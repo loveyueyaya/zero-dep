@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="零依赖工具与工程实践 — devkit, envcheck, 技术文档">
+<title>.env 文件的 10 个安全隐患与防护</title>
+<style>
+:root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+header{border-bottom:1px solid var(--border);padding:1.5rem 2rem;position:sticky;top:0;background:var(--bg);z-index:10}
+header h1{margin:0;font-size:1.2rem}
+header h1 a{color:var(--fg);text-decoration:none}
+nav{margin-top:.5rem}
+nav a{color:var(--accent);margin-right:1.2rem;text-decoration:none;font-size:.9rem}
+nav a:hover{text-decoration:underline}
+main{max-width:820px;margin:0 auto;padding:2rem}
+h1,h2,h3{line-height:1.3;margin-top:2rem;margin-bottom:.8rem}
+h1{font-size:1.8rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h2{font-size:1.4rem}
+h3{font-size:1.1rem}
+p{margin:.8rem 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:.15em .4em;border-radius:3px;font-size:.9em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.88em}
+ul{padding-left:1.5rem}
+li{margin:.3rem 0}
+footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:var(--muted);font-size:.85rem}
+.card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
+.card h3{margin-top:0}
+.meta{color:var(--muted);font-size:.85rem}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="/">Zero-Dependency Tools</a></h1>
+  <nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">零依赖指南</a><a href="/docs/devkit-cookbook.html">devkit 手册</a><a href="/docs/env-security.html">.env 安全</a><a href="/docs/cicd-checklist.html">CI/CD 清单</a></nav>
+</header>
+<main>
+<h1>.env 文件的 10 个安全隐患与防护</h1>
+<p><code>.env</code> 把配置与代码分离，但也把密钥从代码审计的视野中移了出去。下面 10 个隐患按"泄露→误用→失效"的顺序排列，每条给出问题、真实后果、检测方法和修复方案。</p>
+<p>---</p>
+<h2>1. 提交到 git 泄露</h2>
+<p><strong>问题</strong>：<code>.env</code> 被 <code>git add .</code> 带进仓库，或早期提交过、后来删掉但历史里还在。<code>.gitignore</code> 写了 <code>.env</code> 却漏了 <code>.env.local</code>、<code>.env.production</code>、<code>.env.*.local</code> 等变体。更隐蔽的是：<code>.env</code> 曾被提交，后来加入 <code>.gitignore</code>，但历史记录中的 blob 仍可被任意 clone 者取出。</p>
+<p><strong>真实后果</strong>：2024 年 Truffle Security 扫描 GitHub 公开提交，发现约 1200 万个 API 密钥和凭据，其中大量仍然有效。私有仓库同样危险——一旦仓库转为公开、被 fork、或被 CI 的第三方集成读取，密钥即刻外泄。攻击者通常在提交后几分钟内就会扫描到，AWS 密钥泄露到被利用的平均时间以分钟计。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li><code>git log --all --full-history -- "*.env*"</code> 查历史中是否出现过 env 文件。</li>
+<li>在 CI 前置一个 secret 扫描步骤：<code>gitleaks detect --source . --redact</code> 或 <code>trufflehog git file://. --only-verified</code>。</li>
+<li>用 <code>git check-ignore -v .env</code> 确认忽略规则实际命中。</li>
+<li>对历史 blob 用 <code>git rev-list --objects --all | grep -i env</code> 排查。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li><code>.gitignore</code> 首行写 <code>.env*</code>，再用 <code>!.env.example</code> 显式放行模板文件。</li>
+<li>已泄露的密钥必须立即在颁发方撤销并轮换，不要指望"删掉提交"能解决问题（见第 6 条）。</li>
+<li>清理历史用 <code>git filter-repo --path .env --invert-paths</code>，并强推、通知所有协作者重新克隆。</li>
+<li>在 GitHub/GitLab 开启 push protection 或 pre-receive hook，在服务端拦截含密钥的推送。</li>
+</ul>
+<p>---</p>
+<h2>2. 硬编码密钥</h2>
+<p><strong>问题</strong>：为图省事把密钥直接写进源码、Dockerfile、docker-compose.yml、CI 配置、前端打包产物，或 <code>.env.example</code> 里填了真实值。常见变体：<code>const KEY = process.env.KEY || "sk-live-xxxx"</code>——兜底字符串就是裸密钥。</p>
+<p><strong>真实后果</strong>：源码里的密钥会进入构建产物、source map、错误堆栈、镜像层。前端项目尤其致命：任何 <code>VITE_</code>/<code>NEXT_PUBLIC_</code>/<code>REACT_APP_</code> 前缀的变量都会被打进 bundle，浏览器 DevTools 一搜即得。Docker 镜像层中的 ENV 可用 <code>docker history --no-trunc</code> 直接读出。硬编码还导致密钥无法按环境区分，测试环境的 key 被用于生产调用。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>用 <code>gitleaks</code>/<code>trufflehog</code> 扫全仓和构建产物。</li>
+<li>前端项目检查 <code>dist/</code> 中是否出现 <code>sk-</code>、<code>AKIA</code>、<code>ghp_</code>、<code>-----BEGIN</code> 等模式。</li>
+<li><code>docker history --no-trunc &lt;image&gt; | grep -i -E 'key|token|pass'</code>。</li>
+<li>代码评审规则：禁止 <code>process.env.X || "..."</code> 形式出现非空字面量兜底。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>前端只暴露确实公开的配置；任何密钥都通过后端代理调用。</li>
+<li>兜底字符串一律删除，缺失即报错（见第 10 条）。</li>
+<li>运行时注入而非构建时固化：容器用只读文件挂载或 secret 机制，不用 <code>ENV</code> 指令写密钥。</li>
+<li>已提交到构建产物的密钥按泄露处理，轮换。</li>
+</ul>
+<p>---</p>
+<h2>3. 缺少类型校验导致运行时崩溃</h2>
+<p><strong>问题</strong>：<code>process.env</code> 取到的永远是字符串或 <code>undefined</code>，代码却当成布尔、数字、URL 使用。<code>PORT=8080</code> 在 <code>parseInt</code> 前被拼接成 <code>"8080"</code>，<code>DEBUG=false</code> 被 <code>if (process.env.DEBUG)</code> 判为真，<code>DATABASE_URL</code> 少了协议头导致连接库在运行时才抛错。</p>
+<p><strong>真实后果</strong>：故障从启动时前移到运行中。典型场景：健康检查通过、部署成功，直到某个请求路径第一次读到 <code>REDIS_PORT</code> 才崩，表现为间歇性 500 或超时。布尔值误判更隐蔽——<code>ENABLE_CACHE=false</code> 被当成开启，测试环境的缓存策略带进生产。数值越界（<code>PORT=70000</code>、<code>TIMEOUT=-1</code>）让进程卡死或被系统拒绝。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>启动时对配置做 schema 校验（zod、envalid、pydantic-settings、go-playground/validator），失败即退出。</li>
+<li>单测覆盖缺失、空串、非法值、越界值四类输入。</li>
+<li>在 staging 用故意错误的 env 跑冒烟测试，验证启动即失败。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>用带类型的加载器统一入口：<code>z.string().url()</code>、<code>z.coerce.number().int().min(1).max(65535)</code>、<code>z.enum(["true","false"]).transform(v =&gt; v === "true")</code>。</li>
+<li>所有读取走同一个 <code>config</code> 模块，禁止散落 <code>process.env.X</code>。</li>
+<li>校验失败输出明确的变量名和期望格式，直接 <code>process.exit(1)</code>。</li>
+</ul>
+<p>---</p>
+<h2>4. 生产/开发配置混用</h2>
+<p><strong>问题</strong>：一份 <code>.env</code> 通吃所有环境，或开发者把本地 <code>.env</code> 拷到服务器。<code>NODE_ENV</code> 没设或设成 <code>development</code> 却跑在生产，<code>DEBUG=true</code>、<code>MOCK_AUTH=true</code>、<code>ALLOW_ALL_ORIGINS=true</code> 随之进入线上。</p>
+<p><strong>真实后果</strong>：开发用的宽松配置在生产放大成安全事故——CORS 全开、调试端点暴露堆栈和变量、mock 认证绕过鉴权、日志级别为 debug 把敏感字段写进日志。数据库指向开发库，测试数据污染生产或生产操作打向测试环境，故障排查时找不到真实数据。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>启动时断言：生产环境下 <code>NODE_ENV === "production"</code>、<code>DEBUG !== "true"</code>、<code>MOCK_*</code> 不存在、<code>CORS_ORIGIN</code> 不为 <code>*</code>。</li>
+<li>在 CI 里对比各环境 env 的键集合（不是值），差异过大即告警（见第 7 条）。</li>
+<li>部署后探活接口返回环境标识，人工或监控比对。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>按环境拆分 <code>.env.development</code>、<code>.env.production</code>，加载器按 <code>APP_ENV</code> 显式选择，不靠文件存在与否猜测。</li>
+<li>生产配置不放开发者机器，由部署平台下发。</li>
+<li>对危险开关设置"仅非生产可用"的硬校验，生产启动时这些变量存在则直接拒绝启动。</li>
+</ul>
+<p>---</p>
+<h2>5. 敏感值未打码进日志</h2>
+<p><strong>问题</strong>：日志框架打印整个配置对象，异常堆栈携带完整连接串，错误上报把 <code>context</code> 序列化后发往第三方。<code>console.log({ config })</code>、<code>logger.info("connecting", { url: dbUrl })</code> 是高频写法。URL 中内嵌密码（<code>postgres://user:pass@host</code>）尤其容易随错误信息流出。</p>
+<p><strong>真实后果</strong>：日志通常留存 30–90 天、跨团队可见、被采集到第三方 SaaS，泄露面远超代码库。连接串进入日志后，攻击者只需日志读权限即可直连数据库。Sentry/Datadog 一类平台的 <code>beforeSend</code> 若未过滤，密码会长期保存在外部系统。合规上，凭据出现在日志中是审计直接不合格项。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>在日志采集侧配置正则告警：<code>password=</code>、<code>token=</code>、<code>://[^:]+:[^@]+@</code>、<code>AKIA[0-9A-Z]{16}</code>。</li>
+<li>对日志做抽样人工审计，重点看启动日志和异常日志。</li>
+<li>静态扫描 <code>console.log</code>/<code>logger.*</code> 的参数中是否出现 config 对象。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>配置对象实现自定义 <code>toJSON</code>/<code>toString</code>，敏感字段输出 <code>***</code>。</li>
+<li>日志库统一用 redact 列表：pino 的 <code>redact: ['*.password','*.token','req.headers.authorization']</code>，winston 用 format 过滤。</li>
+<li>连接串分离为独立 host/user/password 字段，避免单字符串里含密码。</li>
+<li>第三方错误上报配置 <code>beforeSend</code> 递归脱敏后再发送。</li>
+</ul>
+<p>---</p>
+<h2>6. 密钥轮换困难</h2>
+<p><strong>问题</strong>：密钥散落在开发者本地 <code>.env</code>、CI 变量、容器环境、第三方平台，没有清单，不知道谁在用哪把 key。轮换意味着逐台机器手动改、重启、验证，于是没人愿意轮换，一把 key 用三年。</p>
+<p><strong>真实后果</strong>：泄露确认后无法快速止血——撤销旧 key 会同时打挂未知的下游调用方。轮换窗口从小时级拖到天级，攻击者在这段时间内持续可用。离职人员保留的 env 副本无法回收。审计时给不出"密钥最近轮换时间"的证据。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>建立密钥台账（系统 × 环境 × 持有人 × 上次轮换日期），用脚本对比实际使用（云厂商的 key last-used 时间）与台账。</li>
+<li>云平台开启密钥使用审计（AWS Access Analyzer、GCP 的 key 最后使用时间）。</li>
+<li>抽查：随机挑一把 key，评估从决定轮换到完成需要多久。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>密钥集中托管：AWS Secrets Manager / Vault / Doppler / 云平台 Secret Manager，应用启动时拉取，<code>.env</code> 只保留本地开发用的假值。</li>
+<li>每个环境、每个服务独立密钥，不共享，缩小单点暴露面。</li>
+<li>设计双 key 并存策略：新 key 先上线，观察旧 key 无调用后再吊销，使轮换无停机。</li>
+<li>设定轮换周期（90 天）并加自动化提醒；泄露场景走应急轮换脚本。</li>
+</ul>
+<p>---</p>
+<h2>7. 多环境配置漂移</h2>
+<p><strong>问题</strong>：staging 有 <code>FEATURE_X=true</code>、<code>NEW_API_URL</code> 已更新，生产漏配或配了旧值。环境之间没有统一基线，配置靠人肉同步，新变量只加在开发者本地。</p>
+<p><strong>真实后果</strong>：最典型的线上事故来源之一——staging 全绿，生产因少一个变量走默认分支，行为完全不同；或新服务在 staging 指向新地址、生产仍指旧地址，切换时静默失败。漂移也让故障复现困难，因为没人知道两个环境的配置到底差在哪。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>提取各环境 env 的键名集合（只比键，不比值）做 diff，差异非白名单即告警。</li>
+<li>在部署流程中加入"必需变量清单"检查，缺一个即阻断发布。</li>
+<li>定期跑配置快照对比，把 diff 结果作为发布评审材料。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>维护一份 <code>config.schema</code>（含键名、类型、是否必需、各环境默认值），所有环境从同一 schema 派生。</li>
+<li>部署前脚本比对各环境键集合，差异必须显式登记在白名单里并附原因。</li>
+<li>配置变更走 GitOps：env 文件进版本控制（值用 secret 引用），变更经 MR 评审，杜绝手改。</li>
+</ul>
+<p>---</p>
+<h2>8. CI 里明文注入</h2>
+<p><strong>问题</strong>：CI 配置里直接写 <code>env: API_KEY: sk-xxx</code>，或 <code>echo "$SECRET" &gt; .env</code> 后用 <code>cat .env</code> 调试，或把密钥放进命令行参数（会出现在进程列表和构建日志）。PR 来自 fork 时，流水线仍能读到受保护变量。</p>
+<p><strong>真实后果</strong>：CI 配置和代码一起进仓库，等于第 1 条和第 2 条叠加。构建日志对所有有仓库读权限的人可见，密钥随日志长期留存。<code>echo</code> 到文件再被 <code>cat</code>、或 <code>set -x</code> 打开调试，都是把密钥直接打到日志里。fork PR 默认不共享 secret，但配置不当（<code>pull_request_target</code> 搭配检出 PR 代码）会造成任意代码读取 secret 的经典漏洞。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>扫描 CI 配置文件（<code>.github/workflows/*.yml</code>、<code>.gitlab-ci.yml</code>、<code>Jenkinsfile</code>）中的硬编码值和 <code>echo</code> 敏感变量。</li>
+<li>检查是否有 <code>set -x</code>、<code>cat .env</code>、<code>--password</code> 命令行参数。</li>
+<li>审计触发条件：<code>pull_request_target</code> 是否检出了不可信代码。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li>密钥只放 CI 平台的 secret/masked variable，运行时注入环境，不写文件。</li>
+<li>需要 <code>.env</code> 文件时用 <code>umask 077</code> 创建，作业结束清理；不要 <code>cat</code>。</li>
+<li>关闭 <code>set -x</code>，或在敏感命令前后 <code>set +x</code>；用 <code>::add-mask::</code> 注册动态值。</li>
+<li>对 fork PR 使用 <code>pull_request</code> 事件，secrets 不下发；需要时改由人工审批的 workflow 执行。</li>
+<li>尽量用 OIDC 短期凭据替代长期密钥（GitHub Actions → AWS/GCP 的 roles 直连）。</li>
+</ul>
+<p>---</p>
+<h2>9. 占位符忘改（changeme）</h2>
+<p><strong>问题</strong>：<code>.env.example</code> 里的 <code>DB_PASSWORD=changeme</code>、<code>JWT_SECRET=your-secret-here</code>、<code>ADMIN_PASSWORD=admin123</code> 被直接拷成 <code>.env</code> 上线。或代码里的默认值兜底：<code>SECRET = process.env.SECRET || "changeme"</code>。</p>
+<p><strong>真实后果</strong>：这是真实入侵最省事的入口——攻击者不需要任何技巧，用公开的默认值直接登录或伪造 token。公开的默认 JWT secret 意味着任何人都能签发有效 token 冒充任意用户；默认数据库口令配合暴露的端口就是一条完整攻击链。此类配置在摄像头、IoT、路由器场景被大规模利用，服务端同理。</p>
+<p><strong>检测</strong>：</p>
+<ul>
+<li>启动时黑名单校验：值命中 <code>changeme|change-me|secret|password|admin|test|example|xxx|todo</code> 即拒绝启动（生产环境）。</li>
+<li>扫描所有环境实际运行时配置，与示例文件比对是否仍为默认值。</li>
+<li>安全测试用例：用默认值尝试认证，应失败。</li>
+</ul>
+<p><strong>修复</strong>：</p>
+<ul>
+<li><code>.env.example</code> 中不写任何看似可用的值，写 <code>DB_PASSWORD=</code>（空）或 <code>DB_PASSWORD=&lt;required&gt;</code>，并让加载器把未替换的尖括号值判为无效。</li>
+<li>生产启动强校验：密钥类变量做熵/长度检查（如 JWT secret ≥ 32 字节且非字典词）。</li>
+<li>生成配置用一次性随机值脚本，不靠人手输。</li>
+<li>代码中禁止敏感变量的字面量兜底。</li>
+</ul>
+<p>---</p>
+<h2>10. 缺失变量静默失败</h2>
+<p><strong>问题</strong>：<code>process.env.MISSING</code> 得到 <code>undefined</code>，传给下游变成 <code>"undefined"</code> 字符串、空连接串、或 <code>NaN</code>，程序继续跑，错误在几分钟或几小时后才以奇怪的形式暴露。典型：<code>SMTP_HOST</code> 缺失，发信全部静默丢弃；</p>
+
+</main>
+<footer>
+  Built with zero dependencies. Hosted on GitHub Pages.
+</footer>
+</body>
+</html>

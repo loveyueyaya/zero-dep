@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="零依赖工具与工程实践 — devkit, envcheck, 技术文档">
+<title>CI/CD 上线前检查清单</title>
+<style>
+:root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+header{border-bottom:1px solid var(--border);padding:1.5rem 2rem;position:sticky;top:0;background:var(--bg);z-index:10}
+header h1{margin:0;font-size:1.2rem}
+header h1 a{color:var(--fg);text-decoration:none}
+nav{margin-top:.5rem}
+nav a{color:var(--accent);margin-right:1.2rem;text-decoration:none;font-size:.9rem}
+nav a:hover{text-decoration:underline}
+main{max-width:820px;margin:0 auto;padding:2rem}
+h1,h2,h3{line-height:1.3;margin-top:2rem;margin-bottom:.8rem}
+h1{font-size:1.8rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h2{font-size:1.4rem}
+h3{font-size:1.1rem}
+p{margin:.8rem 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:.15em .4em;border-radius:3px;font-size:.9em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.88em}
+ul{padding-left:1.5rem}
+li{margin:.3rem 0}
+footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:var(--muted);font-size:.85rem}
+.card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
+.card h3{margin-top:0}
+.meta{color:var(--muted);font-size:.85rem}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="/">Zero-Dependency Tools</a></h1>
+  <nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">零依赖指南</a><a href="/docs/devkit-cookbook.html">devkit 手册</a><a href="/docs/env-security.html">.env 安全</a><a href="/docs/cicd-checklist.html">CI/CD 清单</a></nav>
+</header>
+<main>
+<h1>CI/CD 上线前检查清单</h1>
+<p>以下清单以"可执行、可自动化、有明确失败信号"为标准编写。命令默认在 Linux runner 上执行，工具版本以常见 releases 为准。所有检查项都标注了<strong>检查什么 / 怎么自动化 / 失败信号</strong>三段。</p>
+<p>---</p>
+<h2>一、代码质量</h2>
+<h3>1.1 静态分析与规范</h3>
+<p><strong>检查什么</strong>：lint 与静态分析无 error 级别问题；语言版本、格式化规则与仓库配置一致。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash"># Python
+ruff check --output-format=github .
+mypy --strict src/
+# Go
+golangci-lint run --timeout 5m ./...
+# JS/TS
+npx eslint --max-warnings=0 .
+npx tsc --noEmit
+# Java
+mvn -q spotbugs:check checkstyle:check</code></pre>
+<p>在 CI 中作为 <code>quality</code> job，<code>allow_failure: false</code>。配置 <code>.editorconfig</code> + pre-commit hook，防止问题进入主分支前未被发现。</p>
+<p><strong>失败信号</strong>：exit code != 0；lint 报告 error 数量 &gt; 0；<code>tsc --noEmit</code> 输出 TS 错误行；<code>--max-warnings 0</code> 触发 warning 即失败。</p>
+<h3>1.2 依赖与构建产物完整性</h3>
+<p><strong>检查什么</strong>：lockfile 与 manifest 一致；可重复构建；禁止未锁定版本。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">npm ci --ignore-scripts        # 而非 npm install
+git diff --exit-code -- package-lock.json
+# Python
+pip install --require-hashes -r requirements.txt
+poetry lock --check
+# Go
+go mod verify &amp;&amp; git diff --exit-code -- go.sum</code></pre>
+<p><strong>失败信号</strong>：<code>npm ci</code> 报 <code>package-lock.json out of date</code>；<code>git diff --exit-code</code> 返回 1（lockfile 被意外改写）；<code>go mod verify</code> 输出 checksum mismatch。</p>
+<h3>1.3 代码复杂度与重复度</h3>
+<p><strong>检查什么</strong>：圈复杂度、重复率、文件长度超阈值。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">npx jscpd --threshold 5 --reporters console .
+gocyclo -over 15 ./... | tee cyclo.txt &amp;&amp; test ! -s cyclo.txt</code></pre>
+<p><strong>失败信号</strong>：jscpd 重复率 &gt; 5%；<code>gocyclo</code> 有输出（即存在 &gt;15 的函数）；趋势看板中复杂度环比上升超过基线。</p>
+<p>---</p>
+<h2>二、测试</h2>
+<h3>2.1 单元测试与覆盖率</h3>
+<p><strong>检查什么</strong>：所有单测通过；行覆盖率不低于门槛；覆盖率不得环比下降。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash"># Python
+pytest --cov=src --cov-fail-under=80 --cov-report=xml --junitxml=junit.xml
+# Node
+npx jest --coverage --coverageThreshold='{"global":{"lines":80,"branches":70}}'
+# Go
+go test -race -coverprofile=cover.out ./... &amp;&amp; go tool cover -func=cover.out | tail -1</code></pre>
+<p>覆盖率上升为强制项时，用 diff coverage 工具：</p>
+<pre><code class="lang-bash">diff-cover coverage.xml --compare-branch=origin/main --fail-under=90</code></pre>
+<p><strong>失败信号</strong>：pytest exit 1；<code>coverageThreshold</code> 未达标；<code>diff-cover</code> 输出低于 90% 时 exit 1；<code>-race</code> 报告 data race。</p>
+<h3>2.2 集成与端到端测试</h3>
+<p><strong>检查什么</strong>：核心链路（登录、下单、支付回调等）在真实依赖或 testcontainer 中通过。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">docker compose -f docker-compose.test.yml up -d --wait
+pytest -m integration
+npx playwright test --reporter=junit
+docker compose -f docker-compose.test.yml down -v</code></pre>
+<p><strong>失败信号</strong>：容器健康检查超时（<code>--wait</code> 超时退出码非 0）；playwright 截图/trace 作为 artifact 上传并在 PR 中展示失败用例名；flaky 重试超过 2 次仍失败。</p>
+<h3>2.3 回归与契约测试</h3>
+<p><strong>检查什么</strong>：API 契约与服务端实现一致；消费方期望未被破坏。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">npx pact-broker publish pacts/ --consumer-app-version=$GIT_SHA
+npx pact-verifier --provider-base-url=http://localhost:8080</code></pre>
+<p><strong>失败信号</strong>：Pact 验证失败列出被破坏的 interaction；未发布新版本即合并时 broker 返回 404 mismatch。</p>
+<p>---</p>
+<h2>三、配置</h2>
+<h3>3.1 配置一致性</h3>
+<p><strong>检查什么</strong>：不同环境配置键集合一致；无硬编码环境差异；必需的 env var 全部存在。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash"># 对比各环境 config 的键
+./scripts/check-config-keys.sh config/dev.yaml config/prod.yaml
+# 运行时校验
+envsubst &lt; config/template.yaml &gt; /tmp/rendered.yaml
+yq '.requiredEnv[]' config/schema.yaml | xargs -I{} test -n "${!{}}" </code></pre>
+<p>或使用 JSON Schema 校验：</p>
+<pre><code class="lang-bash">ajv validate -s config/schema.json -d config/prod.json</code></pre>
+<p><strong>失败信号</strong>：prod 缺少 dev 中存在的键；<code>envsubst</code> 后仍残留 <code>${VAR}</code>；<code>ajv</code> 报 <code>must have required property</code>。</p>
+<h3>3.2 环境变量与密钥分离</h3>
+<p><strong>检查什么</strong>：代码仓库中无明文密钥；<code>.env</code> 不入库；配置引用 secrets manager 与否。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">gitleaks detect --source . --no-git --exit-code=1
+git ls-files | grep -E '(^|/)\.env(\.|$)' &amp;&amp; exit 1 || true
+git grep -nE 'AKIA[0-9A-Z]{16}|BEGIN (RSA|OPENSSH) PRIVATE KEY' -- . ':!vendor' &amp;&amp; exit 1 || true</code></pre>
+<p><strong>失败信号</strong>：gitleaks 命中规则返回 1；<code>.env</code> 被 <code>git ls-files</code> 输出；<code>git grep</code> 命中 AWS key 或私钥头。</p>
+<h3>3.3 特性开关与迁移</h3>
+<p><strong>检查什么</strong>：新开关默认关闭；数据库变更向后兼容；迁移可回滚或前滚。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">./migrate validate --dry-run
+# 检查新增列的 NOT NULL 是否带默认值
+grep -nE 'ADD COLUMN .* NOT NULL(?! DEFAULT)' migrations/*.sql</code></pre>
+<p><strong>失败信号</strong>：<code>--dry-run</code> 报不可逆迁移；grep 命中不带默认值的 NOT NULL 新增列；未配置 <code>down</code> 迁移脚本。</p>
+<p>---</p>
+<h2>四、安全</h2>
+<h3>4.1 依赖漏洞扫描</h3>
+<p><strong>检查什么</strong>：已知 CVE；高危/严重漏洞阻断发布。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">trivy fs --severity HIGH,CRITICAL --exit-code 1 .
+# 或
+grype dir:. --fail-on high
+npm audit --audit-level=high
+pip-audit --fail-on 1</code></pre>
+<p><strong>失败信号</strong>：<code>--exit-code 1</code> 因 HIGH/CRITICAL 命中；<code>npm audit</code> 输出 CRITICAL 数量 &gt;0；grype 返回非 0。</p>
+<h3>4.2 容器镜像与 IaC 扫描</h3>
+<p><strong>检查什么</strong>：基础镜像非 root 运行；无已知漏洞；Dockerfile 无最佳实践违规；IaC（Terraform/K8s）无高危配置。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">docker build -t app:$GIT_SHA .
+trivy image --severity CRITICAL --exit-code 1 app:$GIT_SHA
+hadolint Dockerfile
+tfsec . --minimum-severity HIGH
+kube-linter lint manifests/</code></pre>
+<p><strong>失败信号</strong>：<code>hadolint</code> 报 DL3002（最后一层非 root）、DL3008（未固定版本）；<code>tfsec</code> 输出 S3 公开读等 HIGH；<code>trivy image</code> 命中 CRITICAL。</p>
+<h3>4.3 SAST / DAST</h3>
+<p><strong>检查什么</strong>：代码级注入、硬编码凭据、不安全反序列化；部署后动态扫描核心接口。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">semgrep ci --config auto --error
+# 上线后（预发环境）
+zap-baseline.py -t https://staging.example.com -r zap.html -I</code></pre>
+<p><strong>失败信号</strong>：semgrep <code>--error</code> 命中规则即失败；ZAP baseline 输出 <code>FAIL-NEW</code> 数量 &gt;0。</p>
+<h3>4.4 权限与签名</h3>
+<p><strong>检查什么</strong>：CI 使用的 Token 最小权限；制品签名完整；允许的人可审批（四眼原则）。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">cosign verify --key cosign.pub registry.example.com/app:$GIT_SHA
+# OIDC 校验（GitHub Actions）
+test "$(jq -r .sub &lt;&lt;&lt; "$ACTIONS_ID_TOKEN")" = "repo:org/repo:ref:refs/heads/main"</code></pre>
+<p><strong>失败信号</strong>：<code>cosign verify</code> 返回 1；OIDC <code>sub</code> 与预期不符；审批人数 0。</p>
+<p>---</p>
+<h2>五、部署</h2>
+<h3>5.1 制品与版本</h3>
+<p><strong>检查什么</strong>：制品 hash 与批准版本一致；版本号语义化且唯一；回滚包可用。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">sha256sum -c dist/app-$VERSION.sha256
+git tag --contains $GIT_SHA
+docker manifest inspect registry.example.com/app:$VERSION &gt;/dev/null</code></pre>
+<p><strong>失败信号</strong>：<code>sha256sum -c</code> 报 FAILED；<code>git tag --contains</code> 为空；镜像 tag 已存在但 SHA 不同（不可变 tag 冲突）。</p>
+<h3>5.2 部署策略与预检</h3>
+<p><strong>检查什么</strong>：健康检查就绪/存活探针配置正确；资源 requests/limits 已设；滚动更新 maxUnavailable 合理。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">kubectl apply --dry-run=server -f manifests/
+kubeconform -strict -summary manifests/
+kubectl get deploy app -o jsonpath='{.spec.template.spec.containers[0].resources}' | jq -e '.requests and .limits'</code></pre>
+<p><strong>失败信号</strong>：<code>--dry-run=server</code> 报 validation error；kubeconform 报不合规资源；resources 为空导致 <code>jq -e</code> 返回 1。</p>
+<h3>5.3 部署后健康与烟雾测试</h3>
+<p><strong>检查什么</strong>：Pod 全部 Ready；冒烟测试通过；错误率与延迟在窗内。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">kubectl rollout status deployment/app --timeout=300s
+./scripts/smoke.sh https://staging.example.com
+curl -sf -o /dev/null -w '%{http_code}' https://staging.example.com/healthz | grep -q 200</code></pre>
+<p><strong>失败信号</strong>：<code>rollout status</code> 超时 exit 1；<code>smoke.sh</code> 任一断言失败；<code>/healthz</code> 返回非 200。此时自动执行 <code>kubectl rollout undo deployment/app</code>。</p>
+<p>---</p>
+<h2>六、监控</h2>
+<h3>6.1 指标与告警</h3>
+<p><strong>检查什么</strong>：新服务已接入指标；关键 SLI（错误率、p95 延迟、QPS）有 dashboard；告警规则已加载且测试触发。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">promtool check rules alerts.yml
+amtool check-config alertmanager.yml
+# 冒烟检查指标存在
+curl -sf http://prometheus:9090/api/v1/query?query='up{job="app"}' | jq -e '.data.result | length &gt; 0'</code></pre>
+<p><strong>失败信号</strong>：<code>promtool</code> 语法错误 exit 1；<code>up{job="app"}</code> 查询结果为空；告警测试（<code>amtool alert add</code> 触发 dry-run）无路由到预期 receiver。</p>
+<h3>6.2 日志与追踪</h3>
+<p><strong>检查什么</strong>：结构化日志含 trace_id、service、env 字段；trace 已上报；日志不泄露 PII/密钥。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">curl -sf http://jaeger:16686/api/services | jq -e '.data | index("app")'
+./scripts/assert-log-fields.sh logs/app.log
+grep -nE 'password|secret|token' logs/app.log &amp;&amp; exit 1 || true</code></pre>
+<p><strong>失败信号</strong>：Jaeger 服务列表无 <code>app</code>；日志缺少 <code>trace_id</code> 字段；grep 命中敏感词。</p>
+<h3>6.3 发布看板与回滚开关</h3>
+<p><strong>检查什么</strong>：发布后 15 分钟内核心指标对比基线；错误预算消耗可查；回滚按钮/命令可用。</p>
+<p><strong>怎么自动化</strong>：</p>
+<pre><code class="lang-bash">./scripts/compare-error-budget.sh --env prod --window 15m --threshold 2x
+# 若超预算则自动触发
+kubectl rollout undo deployment/app</code></pre>
+<p><strong>失败信号</strong>：错误预算消耗超过 2 倍基线；回滚脚本 dry-run 失败（如历史版本被 GC）；看板缺失新版本数据（<code>container_image_id</code> 标签未更新）。</p>
+<p>---</p>
+<h2>汇总：一次性编排入口</h2>
+<p>将以上检查串成一个 <code>pre-deploy</code> pipeline：</p>
+<pre><code class="lang-yaml">stages: [quality, test, config, security, deploy, monitor]
+
+quality:
+  script: [ruff check ., mypy --strict src/, npm ci, npx tsc --noEmit]
+test:
+  script: [pytest --cov-fail-under=80, diff-cover --fail-under=90]
+config:
+  script: [gitleaks detect --exit-code=1, ajv validate -s config/schema.json -d config/prod.json]
+security:
+  script: [trivy fs --severity HIGH,CRITICAL --exit-code 1 ., semgrep ci --error]
+deploy:
+  script: [kubectl apply --dry-run=server -f manifests/, kubectl rollout status deployment/app --timeout=300s]
+monitor:
+  script: [promtool check rules alerts.yml, ./scripts/compare-error-budget.sh]
+  when: on_success
+  allow_failure: false</code></pre>
+<p><strong>通用失败信号约定</strong>：job 返回非 0、或输出命中设定阈值、或断言脚本打印 <code>FAIL</code>。失败时 pipeline 在 <code>deploy</code> 前即阻断；<code>deploy</code> 后失败则执行 <code>kubectl rollout undo</code> 并写入发布失败事件。每项检查均需产出 artifact（报告、覆盖率、扫描结果），作为审计留痕。</p>
+
+</main>
+<footer>
+  Built with zero dependencies. Hosted on GitHub Pages.
+</footer>
+</body>
+</html>

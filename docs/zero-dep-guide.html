@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="零依赖工具与工程实践 — devkit, envcheck, 技术文档">
+<title>为什么零依赖工具值得用</title>
+<style>
+:root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+header{border-bottom:1px solid var(--border);padding:1.5rem 2rem;position:sticky;top:0;background:var(--bg);z-index:10}
+header h1{margin:0;font-size:1.2rem}
+header h1 a{color:var(--fg);text-decoration:none}
+nav{margin-top:.5rem}
+nav a{color:var(--accent);margin-right:1.2rem;text-decoration:none;font-size:.9rem}
+nav a:hover{text-decoration:underline}
+main{max-width:820px;margin:0 auto;padding:2rem}
+h1,h2,h3{line-height:1.3;margin-top:2rem;margin-bottom:.8rem}
+h1{font-size:1.8rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h2{font-size:1.4rem}
+h3{font-size:1.1rem}
+p{margin:.8rem 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:.15em .4em;border-radius:3px;font-size:.9em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.88em}
+ul{padding-left:1.5rem}
+li{margin:.3rem 0}
+footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:var(--muted);font-size:.85rem}
+.card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
+.card h3{margin-top:0}
+.meta{color:var(--muted);font-size:.85rem}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="/">Zero-Dependency Tools</a></h1>
+  <nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">零依赖指南</a><a href="/docs/devkit-cookbook.html">devkit 手册</a><a href="/docs/env-security.html">.env 安全</a><a href="/docs/cicd-checklist.html">CI/CD 清单</a></nav>
+</header>
+<main>
+<h1>为什么零依赖工具值得用</h1>
+<h2>引言:依赖是一种负债</h2>
+<p>现代 JavaScript 生态的默认姿态是“装一个包解决问题”。但每个被引入的包都不是免费的:它带来传递依赖树、维护者信任边界、版本兼容矩阵,以及 CI 时间与安装体积。一个直接依赖平均会拉入数十个传递依赖,其中任意一个被投毒,风险都等价于你自己的代码被盗。</p>
+<p>零依赖工具的核心价值不是“少装几个包”的美学,而是<strong>把攻击面、体积和维护责任收敛到可审计的范围内</strong>。下面从风险、真实案例、适用判断和工具清单四部分展开。</p>
+<h2>一、npm 依赖的具体风险</h2>
+<h3>1.1 供应链攻击:传递依赖是主要入口</h3>
+<p>npm 生态的公开数据显示,典型的 Node 项目 node_modules 中,直接依赖通常只占依赖总数的 5%–10%,其余都是传递依赖。攻击者无需攻破你要用的那个包,只需污染它依赖树深处的某个小包即可。</p>
+<p>常见的攻击形态:</p>
+<ul>
+<li><strong>安装脚本执行</strong>:package.json 的 <code>preinstall</code>/<code>postinstall</code> 字段在 <code>npm install</code> 时自动执行任意代码,且默认无沙箱、无提示。大量项目从未关闭该行为(<code>npm config set ignore-scripts true</code> 并不普及)。</li>
+<li><strong>依赖混淆(dependency confusion)</strong>:利用私有包名与公共 registry 命名冲突,让构建系统拉取到攻击者发布的同名包。</li>
+<li><strong>维护者账号劫持</strong>:通过钓鱼、凭证泄露获取包发布权,发布带恶意代码的新版本。</li>
+<li><strong>恶意版本回填</strong>:对新版本发布后,再回填篡改旧版本,绕过“锁版本”直觉。</li>
+</ul>
+<p>这些风险的关键特征是:<strong>你审查了自己的代码,但审查不了依赖树里的每一个包</strong>。一个中等规模项目的 node_modules 动辄上千个包、数十万行代码,人工审计不现实,自动化扫描也只能覆盖已知模式。</p>
+<h3>1.2 体积:安装与冷启动成本</h3>
+<p>体积问题在 CI/CD、Serverless、容器镜像和 CLI 工具场景下会被放大:</p>
+<ul>
+<li>一个仅需“解析命令行参数”的库,常见实现加上其依赖可达数 MB 的 node_modules。</li>
+<li>Serverless 冷启动受包解压与模块加载影响,依赖树越深,加载路径越长。Node 的 <code>require</code> 是同步且逐文件执行的,深层依赖会显著拉长启动时间。</li>
+<li>容器镜像层数增加,缓存命中率下降,构建时间与存储成本上升。</li>
+</ul>
+<p>零依赖工具通常把体积压到几十 KB 以内,且没有传递依赖,安装即用。</p>
+<h3>1.3 维护负担</h3>
+<ul>
+<li><strong>版本升级连锁反应</strong>:升级一个直接依赖,可能要求同步升级或降级若干传递依赖,引发语义化版本(semver)冲突。</li>
+<li><strong>锁文件漂移</strong>:不同环境、不同 npm 版本生成的 lockfile 可能出现差异,导致“本地能跑、CI 挂掉”。</li>
+<li><strong>废弃与归档</strong>:依赖的维护者停止维护后,你被迫承担 fork 或迁移成本,而这类包往往藏在依赖树深处,难以发现。</li>
+<li><strong>审计告警噪声</strong>:<code>npm audit</code> 常因传递依赖报出大量告警,其中多数与你的实际使用路径无关,反而稀释了真正需要处理的问题。</li>
+</ul>
+<h2>二、三个真实案例</h2>
+<h3>2.1 event-stream 投毒(2018)</h3>
+<p>event-stream 是当时周下载量达数百万的流行包。攻击者通过社交工程获取了原维护者的信任,接手发布权,随后引入一个名为 <code>flatmap-stream</code> 的恶意依赖。该依赖携带经加密混淆的载荷,专门针对 <code>copay</code>(一个比特币钱包库)的构建环境,试图窃取加密货币私钥。</p>
+<p>事件暴露了两个结构性问题:</p>
+<li><strong>维护者转移缺乏治理</strong>:包的发布权可以私下移交,下游用户无感知。</li>
+<li><strong>传递依赖是盲区</strong>:绝大多数 event-stream 用户从未直接使用 <code>flatmap-stream</code>,也不会去审查它。</li>
+<p>事后社区才普遍意识到:依赖树的深度本身就是风险面。</p>
+<h3>2.2 colors.js / faker.js 作者故意破坏(2022)</h3>
+<p>colors.js(终端着色)与 faker.js(测试假数据生成)的作者在一次争议后,主动发布了包含无限循环与乱码输出的版本。由于这两个包被大量项目直接或间接依赖,短时间内大量 CI 流水线卡死、构建失败、日志被污染。</p>
+<p>这一事件的意义与投毒不同:它不是外部攻击,而是<strong>维护者单点权力</strong>的展示。一个包的“正确行为”完全依赖一个人的意愿,而下游没有任何技术手段约束。锁版本可以缓解,但锁版本又带来安全补丁无法及时获取的矛盾。</p>
+<h3>2.3 left-pad 删除事件(2016)</h3>
+<p>left-pad 是一个仅十几行、用于字符串左填充的包。作者因与 npm 的命名争议将它从 registry 撤下,结果导致包括 Babel 在内的大量知名项目 <code>npm install</code> 失败、构建中断,波及整个前端社区。</p>
+<p>这个案例最直接地说明了问题:<strong>一个可以被十行代码替代的功能,却成了关键路径上的单点</strong>。它也直接推动了 npm 后续对撤包行为的限制,以及社区对“迷你依赖”必要性的反思。</p>
+<h2>三、什么场景适合零依赖</h2>
+<p>不是所有项目都该零依赖。判断标准如下:</p>
+<p><strong>适合零依赖的信号:</strong></p>
+<li><strong>功能边界清晰且有限</strong>:如 CLI 参数解析、颜色输出、路径拼接、深拷贝、日期格式化。这类逻辑可被完整实现并在数百行内审查。</li>
+<li><strong>运行在最敏感的位置</strong>:构建工具链、CI 脚本、代码扫描器、发布流程中的工具。这些位置一旦被污染,影响的是整个交付链路。</li>
+<li><strong>分发形态要求小而快</strong>:CLI 工具、Serverless 函数、容器基础工具、浏览器内嵌脚本。体积和冷启动是硬指标。</li>
+<li><strong>长期稳定、低变更</strong>:工具行为已定型,不需要频繁跟进上游特性。自己维护的边际成本低。</li>
+<li><strong>团队有能力审计</strong>:作者愿意读完全部源码,且代码量在可控范围内。</li>
+<p><strong>不适合零依赖的信号:</strong></p>
+<ul>
+<li>功能复杂且需要持续跟进(如完整的加密库、解析器生成器、跨平台文件系统抽象)。</li>
+<li>涉及安全关键的原语(密码学、TLS、序列化格式),应使用经审计的成熟实现而非自研。</li>
+<li>团队没有维护意愿,零依赖会变成“自己写的无人维护的包”。</li>
+</ul>
+<p>判断的核心问题不是“能不能不用依赖”,而是:<strong>这个依赖的信任成本和维护成本,是否高于自己实现并审查的成本。</strong></p>
+<h2>四、五个真实存在的优秀零依赖工具</h2>
+<p>以下工具均以“无运行期依赖”为设计目标,且在生产中被广泛使用。</p>
+<li><strong>picocolors</strong> — 终端颜色输出。替代 chalk 的轻量方案,单文件、零依赖,体积极小,API 与 chalk 高度兼容,常被 Vite 等工具链采用。</li>
+<li><strong>commander</strong> — Node CLI 框架。长期保持零运行期依赖,提供参数解析、子命令、帮助生成,是大量 CLI 工具的基础。</li>
+<li><strong>yocto-queue</strong> — 极小队列实现。零依赖,被 Sindre Sorhus 系列工具及部分构建工具使用,用来替代体积更大的队列库。</li>
+<li><strong>nanoid</strong> — 唯一 ID 生成。零依赖、体积小、支持自定义字母表,常用于前端与 Node 环境生成短 ID。</li>
+<li><strong>defu</strong> — 对象默认值合并。零依赖,提供深合并与默认值语义,被 Nuxt 生态等采用。</li>
+<p>这些工具的共同点:功能聚焦、源码可完整通读、无传递依赖、维护活跃或行为稳定。它们证明了“零依赖”不是原始,而是<strong>把复杂度留在自己可控的范围内</strong>。</p>
+<h2>结语</h2>
+<p>依赖不是免费的。event-stream、colors.js、left-pad 三个案例分别展示了传递依赖投毒、维护者单点破坏、迷你依赖单点失效三类风险,而它们都指向同一个结论:<strong>依赖树的每一层都是信任边界</strong>。</p>
+<p>零依赖工具不是要消灭依赖,而是在功能边界清晰、位置敏感、体积敏感的场合,主动把信任边界收回到可审计的代码内。选型时问一句“这个依赖的信任与维护成本,是否高于自己实现并审查的成本”,比默认 <code>npm install</code> 更接近工程判断。</p>
+
+</main>
+<footer>
+  Built with zero dependencies. Hosted on GitHub Pages.
+</footer>
+</body>
+</html>
