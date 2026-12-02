@@ -1,11 +1,8 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
+<html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="零依赖工具与工程实践 — devkit, envcheck, 技术文档">
-<title>CI/CD 上线前检查清单</title>
-<style>
+<meta name="description" content="Zero-dependency tools: envcheck, devkit, and practical engineering guides">
+<title>CI/CD 上线前检查清单</title><style>
 :root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
 *{box-sizing:border-box}
 body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
@@ -31,15 +28,9 @@ footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:v
 .card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
 .card h3{margin-top:0}
 .meta{color:var(--muted);font-size:.85rem}
-</style>
-</head>
-<body>
-<header>
-  <h1><a href="/">Zero-Dependency Tools</a></h1>
-  <nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">零依赖指南</a><a href="/docs/devkit-cookbook.html">devkit 手册</a><a href="/docs/env-security.html">.env 安全</a><a href="/docs/cicd-checklist.html">CI/CD 清单</a></nav>
-</header>
-<main>
-<h1>CI/CD 上线前检查清单</h1>
+</style></head>
+<body><header><h1><a href="/zero-dep/">Zero-Dependency Tools</a></h1><nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">为什么零依赖工具值得用</a><a href="/docs/devkit-cookbook.html">devkit Cookb</a><a href="/docs/env-security.html">.env 文件的 10 </a><a href="/docs/cicd-checklist.html">CI/CD 上线前检查清</a><a href="/docs/node-zero-dep-patterns.html">Node.js 零依赖实</a><a href="/docs/csv-edge-cases.html">CSV 解析的 15 个</a><a href="/docs/shell-vs-node.html">什么时候用 Shell，</a><a href="/docs/port-scanner-ethics.html">端口扫描的技术原理与合法</a></nav></header>
+<main><h1>CI/CD 上线前检查清单</h1>
 <p>以下清单以"可执行、可自动化、有明确失败信号"为标准编写。命令默认在 Linux runner 上执行，工具版本以常见 releases 为准。所有检查项都标注了<strong>检查什么 / 怎么自动化 / 失败信号</strong>三段。</p>
 <p>---</p>
 <h2>一、代码质量</h2>
@@ -231,10 +222,6 @@ monitor:
   when: on_success
   allow_failure: false</code></pre>
 <p><strong>通用失败信号约定</strong>：job 返回非 0、或输出命中设定阈值、或断言脚本打印 <code>FAIL</code>。失败时 pipeline 在 <code>deploy</code> 前即阻断；<code>deploy</code> 后失败则执行 <code>kubectl rollout undo</code> 并写入发布失败事件。每项检查均需产出 artifact（报告、覆盖率、扫描结果），作为审计留痕。</p>
-
 </main>
-<footer>
-  Built with zero dependencies. Hosted on GitHub Pages.
-</footer>
-</body>
-</html>
+<footer>Zero dependencies. Hosted on GitHub Pages.</footer>
+</body></html>

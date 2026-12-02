@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Zero-dependency tools: envcheck, devkit, and practical engineering guides">
+<title>什么时候用 Shell，什么时候用 Node</title><style>
+:root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+header{border-bottom:1px solid var(--border);padding:1.5rem 2rem;position:sticky;top:0;background:var(--bg);z-index:10}
+header h1{margin:0;font-size:1.2rem}
+header h1 a{color:var(--fg);text-decoration:none}
+nav{margin-top:.5rem}
+nav a{color:var(--accent);margin-right:1.2rem;text-decoration:none;font-size:.9rem}
+nav a:hover{text-decoration:underline}
+main{max-width:820px;margin:0 auto;padding:2rem}
+h1,h2,h3{line-height:1.3;margin-top:2rem;margin-bottom:.8rem}
+h1{font-size:1.8rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h2{font-size:1.4rem}
+h3{font-size:1.1rem}
+p{margin:.8rem 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:.15em .4em;border-radius:3px;font-size:.9em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.88em}
+ul{padding-left:1.5rem}
+li{margin:.3rem 0}
+footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:var(--muted);font-size:.85rem}
+.card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
+.card h3{margin-top:0}
+.meta{color:var(--muted);font-size:.85rem}
+</style></head>
+<body><header><h1><a href="/zero-dep/">Zero-Dependency Tools</a></h1><nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">为什么零依赖工具值得用</a><a href="/docs/devkit-cookbook.html">devkit Cookb</a><a href="/docs/env-security.html">.env 文件的 10 </a><a href="/docs/cicd-checklist.html">CI/CD 上线前检查清</a><a href="/docs/node-zero-dep-patterns.html">Node.js 零依赖实</a><a href="/docs/csv-edge-cases.html">CSV 解析的 15 个</a><a href="/docs/shell-vs-node.html">什么时候用 Shell，</a><a href="/docs/port-scanner-ethics.html">端口扫描的技术原理与合法</a></nav></header>
+<main><h1>什么时候用 Shell，什么时候用 Node</h1>
+<p>选型的核心不是"哪个更强"，而是<strong>任务形态</strong>：一次性、以进程编排为主、文本流为主的任务倾向 Shell；需要结构化数据、复杂控制流、错误可恢复、长期维护的任务倾向 Node。下面逐项拆。</p>
+<p>---</p>
+<h2>1. 文件操作：find/xargs vs fs API</h2>
+<p><strong>Shell 侧。</strong> <code>find</code> 的强项是"遍历 + 过滤 + 立即对每个结果执行外部命令"这条流水线，几乎零成本：</p>
+<pre><code class="lang-bash">find . -name '*.log' -mtime +7 -size +10M -print0 | xargs -0 gzip</code></pre>
+<p>这行做了四件事：递归遍历、按名字/时间/大小过滤、以 NUL 分隔（正确处理含空格换行的文件名）、批量调用 gzip。写 Node 版本要手写递归、处理符号链接、<code>.gitignore</code> 排除、错误吞掉策略：</p>
+<pre><code class="lang-js">const fs = require('fs/promises');
+const path = require('path');
+
+async function* walk(dir) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); }
+  catch { return; }                       // 权限/竞态错误静默跳过
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) yield* walk(p);
+    else if (e.isFile()) yield p;
+  }
+}
+
+(async () =&gt; {
+  for await (const p of walk('.')) {
+    if (!p.endsWith('.log')) continue;
+    const st = await fs.stat(p).catch(() =&gt; null);
+    if (!st || st.size &lt;= 10 * 1024 * 1024) continue;
+    if (Date.now() - st.mtimeMs &lt; 7 * 86400e3) continue;
+    // ……压缩逻辑还得自己写
+  }
+})();</code></pre>
+<p><strong>代价对比。</strong> <code>find</code> 已经是 C 程序直接调 <code>getdents64</code>，额外开销只在 <code>xargs</code> 派生进程；Node 版本每次 <code>readdir/stat</code> 都走 libuv 线程池 + JS 对象分配，在几十万文件的目录上，Node 的 <code>stat</code> 批量调用通常比 <code>find</code> 慢 3～10 倍（量级估算，视文件系统缓存命中率浮动很大）。</p>
+<p><strong>结论。</strong> 一次性清理、扫描、批量重命名 → <code>find</code>。需要按业务规则判断（读文件头、查数据库、写审计日志）、需要跨平台且被产品代码引用 → <code>fs</code> API。<strong>注意 <code>find</code> 与 <code>.gitignore</code> 语义无关</strong>，要尊重忽略规则用 <code>rg --files</code> 或 Node 侧 <code>fast-glob</code>。</p>
+<p>---</p>
+<h2>2. 文本处理：sed/awk vs 字符串方法</h2>
+<p><strong>Shell 侧。</strong> 按行、按字段、按正则的流式变换，<code>awk</code> 是事实标准：</p>
+<pre><code class="lang-bash">awk -F'\t' '$3 &gt; 100 &amp;&amp; $5 ~ /^(ERROR|FATAL)$/ {c[$1]++} END {for (k in c) print c[k], k}' app.log \
+  | sort -rn | head -20</code></pre>
+<p>聚合、计数、Top-N 一行搞定，内存只保留聚合状态（<code>awk</code> 的关联数组），GB 级日志也能流式跑完。</p>
+<p><strong>Node 侧。</strong> 优势在嵌套结构、多行记录、需要状态机或依赖库的场景：</p>
+<pre><code class="lang-js">const { createReadStream } = require('fs');
+const { createInterface } = require('readline');
+
+const counts = new Map();
+const rl = createInterface({ input: createReadStream('app.log'), crlfDelay: Infinity });
+rl.on('line', (line) =&gt; {
+  const f = line.split('\t');
+  if (f.length &lt; 5) return;
+  if (!(Number(f[2]) &gt; 100)) return;
+  if (!/^(ERROR|FATAL)$/.test(f[4])) return;
+  counts.set(f[0], (counts.get(f[0]) || 0) + 1);
+});
+rl.on('close', () =&gt; {
+  [...counts].sort((a, b) =&gt; b[1] - a[1]).slice(0, 20)
+    .forEach(([k, v]) =&gt; console.log(v, k));
+});</code></pre>
+<p><strong>取舍点。</strong> <code>sed</code>/<code>awk</code> 的描述能力在"单行内字段级操作"上极强，但一旦出现<strong>跨行记录</strong>（JSON 多行日志、括号嵌套）、<strong>UTF-8 字符级处理</strong>、<strong>复杂的转义规则</strong>，awk 的脚本会迅速退化成不可读的正则堆叠。反之，大量小文件逐行替换，Node 要处理背压（backpressure）和流错误，代码量是 <code>sed -i</code> 的十倍。</p>
+<p><strong>性能量级。</strong> 纯行过滤 + 简单替换，<code>sed</code>/<code>awk</code> 处理 1GB 文本约在数秒级；Node <code>readline</code> 同等工作量通常慢 2～5 倍，瓶颈在每行的字符串分配与 GC。但若每行都要做复杂正则回溯，差距可能反转——V8 的 JIT 正则在热循环里往往快过 <code>awk</code> 的解释执行。</p>
+<p>---</p>
+<h2>3. JSON 处理：jq vs JSON.parse</h2>
+<p><strong>这是差异最大的一项。</strong> <code>JSON.parse</code> 一行拿到对象，但<strong>流式大 JSON</strong> 是 Node 的弱点：<code>JSON.parse</code> 必须先把整个字符串加载进内存，2GB 文件直接爆。</p>
+<p><strong>jq 侧。</strong></p>
+<pre><code class="lang-bash">jq -r '.items[] | select(.status=="failed") | [.id, .ts] | @tsv' resp.json</code></pre>
+<p><code>jq</code> 天然适配"从大文档里挑字段"的任务，过滤、投影、转换表达式化，管道输出可直接喂给下一个进程。</p>
+<p><strong>Node 侧大文件方案</strong>：用流式解析器（<code>stream-json</code>、<code>@streamparser/json</code>）做增量解析：</p>
+<pre><code class="lang-js">const { parser } = require('stream-json');
+const { streamArray } = require('stream-json/streamers/StreamArray');
+const { chain } = require('stream-chain');
+const fs = require('fs');
+
+const pipeline = chain([
+  fs.createReadStream('huge.json'),
+  parser(),
+  streamArray(),
+]);
+pipeline.on('data', ({ value }) =&gt; {
+  if (value.status === 'failed') console.log(value.id, value.ts);
+});</code></pre>
+<p>这可行但代码、依赖、心智成本都高。</p>
+<p><strong>判断标准。</strong> 只要数据能放进内存且有结构化的下游逻辑（校验、类型转换、与数据库交互），<code>JSON.parse</code> 完胜；只在命令行上"扫描/筛选/重排一份 JSON"，<code>jq</code> 完胜。<strong>中间地带</strong>是 CI 里校验 package.json 字段、改配置——两者都行，但 <code>jq</code> 不需要 <code>node</code> 环境，<code>JSON.parse</code> 不需要额外安装。</p>
+<p><strong>陷阱。</strong> <code>jq</code> 对超大整数的精度处理与 JS 不同（超过 2^53 时两者都会失真，但 <code>jq</code> 用 IEEE754 double，<code>JSON.parse</code> 也是）；<strong>金额、ID 类字段不要交给任何一方的默认数字解析</strong>，用字符串传。</p>
+<p>---</p>
+<h2>4. 并发：xargs -P vs Promise.all</h2>
+<p><strong>Shell 侧。</strong></p>
+<pre><code class="lang-bash">cat urls.txt | xargs -P 8 -I{} curl -fsS -o /dev/null -w '%{http_code} {}\n' {}</code></pre>
+<p><code>-P 8</code> 起 8 个进程，天然隔离：一个 curl 崩了不影响其他；不需要事件循环；CPU 型任务（压缩、转码）也是真并行，因为进程级并行不受单线程限制。</p>
+<p><strong>Node 侧。</strong></p>
+<pre><code class="lang-js">const fs = require('fs/promises');
+const urls = (await fs.readFile('urls.txt', 'utf8')).split('\n').filter(Boolean);
+
+const LIMIT = 8;
+let i = 0;
+const results = [];
+async function worker() {
+  while (i &lt; urls.length) {
+    const idx = i++;
+    const url = urls[idx];
+    try {
+      const r = await fetch(url, { method: 'HEAD' });
+      results[idx] = `${r.status} ${url}`;
+    } catch (e) {
+      results[idx] = `ERR ${url} ${e.message}`;
+    }
+  }
+}
+await Promise.all(Array.from({ length: LIMIT }, worker));
+console.log(results.join('\n'));</code></pre>
+<p><strong>关键点：<code>Promise.all</code> 本身不做限流。</strong> 直接 <code>urls.map(u =&gt; fetch(u))</code> 会瞬间打满文件描述符和连接数，实际上限取决于 OS 的 <code>ulimit -n</code> 和对端承受力。生产代码必须自己实现信号量式的 worker pool（如上），或引入 <code>p-limit</code>。这是新手最常见的坑。</p>
+<p><strong>对比。</strong></p>
+<ul>
+<li>IO 密集、任务数千、需要共享内存/连接池/结果聚合 → Node，异步模型无进程开销，单进程可轻松维持数百并发。</li>
+<li>CPU 密集、任务需要强隔离（外部工具、可能挂死的命令）→ <code>xargs -P</code>。Node 做 CPU 并行得上 <code>worker_threads</code> 或 <code>child_process</code>，本质又回到多进程。</li>
+<li>任务量级估算：<code>xargs -P 64</code> 派发几千个短命令，进程 fork 开销在毫秒级/个；Node 同量级的 async 任务调度开销在微秒级/个。<strong>几千个以上的轻任务，Node 的调度成本低一到两个数量级</strong>，但单任务只要跑超过几十毫秒，fork 成本就被稀释了。</li>
+</ul>
+<p>---</p>
+<h2>5. 错误处理：set -e vs try/catch</h2>
+<p><strong>这是 Shell 最大的坑。</strong> <code>set -e</code> 的语义比很多人以为的窄得多：命令在 <code>if</code>、<code>&amp;&amp;</code>、<code>||</code>、<code>!</code> 后、管道非末段、函数内被条件调用时<strong>都不触发退出</strong>；<code>set -o pipefail</code> 才让管道失败可见；<code>set -u</code> 才让未定义变量报错。一个健壮的脚本模板：</p>
+<pre><code class="lang-bash">#!/usr/bin/env bash
+set -euo pipefail
+trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" &gt;&amp;2' ERR</code></pre>
+<p>即便如此，清理逻辑（<code>trap EXIT</code>）、部分失败（一批文件里几个失败要不要继续）、重试，Shell 写起来都很别扭。</p>
+<p><strong>Node 侧。</strong></p>
+<pre><code class="lang-js">async function main() {
+  try {
+    await doWork();
+  } catch (e) {
+    console.error('failed:', e);
+    process.exitCode = 1;   // 比 process.exit() 温和，允许流 flush
+  } finally {
+    await cleanup();
+  }
+}
+main();</code></pre>
+<p>结构化：错误是值、可携带类型、可选择性捕获（只捕某类错误重试，其余上抛）、<code>finally</code> 保证清理。<strong>注意两个 Node 陷阱</strong>：<code>process.exit(code)</code> 会截断未 flush 的 stdout 写入，优先设 <code>process.exitCode</code>；<code>unhandledRejection</code> 在 Node 15+ 默认使进程退出，别指望"忘了 catch 也没事"。</p>
+<p><strong>结论。</strong> 超过三行逻辑、涉及清理或部分失败容忍 → Node 的 <code>try/catch</code> 表达力压倒性。Shell 适合"要么全成要么全崩"的线性脚本，且务必开 <code>set -euo pipefail</code> + <code>trap ERR</code>。</p>
+<p>---</p>
+<h2>6. 可移植性：POSIX vs Node 内置</h2>
+<p><strong>Shell 的"可移植"是有条件的。</strong> <code>sh</code> 是 POSIX 保证的，但 <code>find -print0</code>、<code>xargs -0</code>、<code>sed -i</code>（GNU 与 BSD 参数不同：<code>sed -i ''</code>）、<code>grep -P</code>、<code>date -d</code>、数组、<code>[[ ]]</code> 全是扩展。真要在 Alpine（busybox）、macOS（BSD 工具）、Linux（GNU 工具）间兼容，脚本复杂度会显著上升。目标平台锁定 Linux 时，直接用 GNU 工具即可，别为"可移植"牺牲清晰度。</p>
+<p><strong>Node 侧。</strong> 同一份 <code>fs</code>/<code>path</code>/<code>child_process</code> 代码在三大平台行为一致，<code>path.join</code>/<code>path.sep</code> 处理分隔符，CSV/JSON/HTTP 标准库齐全。代价是<strong>必须存在 Node 运行时</strong>，且版本差异真实存在（<code>fetch</code> 18 才稳定、<code>fs/promises</code> 的某些选项、<code>structuredClone</code> 17+）。用 <code>package.json</code> 的 <code>engines</code> 或 <code>.nvmrc</code> 约束。</p>
+<p><strong>取舍。</strong> 部署目标是标准 Linux 容器 → 两者都稳，Shell 少一层依赖。需要跨 macOS/Linux/Windows 开发者机器、或作为 npm 包分发 → Node。<strong>分发为前提时 Node 通常更省心</strong>：不用假设用户装了 <code>jq</code>/<code>gnu-sed</code>。</p>
+<p>---</p>
+<h2>7. 性能对比（量级估算）</h2>
+<p>以下为同一台机器上的<strong>数量级</strong>，非精确基准，随数据形态差异极大：</p>
+<p><strong>结论性规律</strong>：Shell 的优势来自"零启动成本 + C 程序直接系统调用 + 流式常量内存"；Node 的优势来自"每任务微秒级调度 + JIT 热路径 + 无进程隔离开销"。<strong>数据量越大、越流式 → Shell；任务越碎、逻辑越结构化 → Node。</strong></p>
+<p>---</p>
+<h2>8. 团队协作：谁能读懂</h2>
+<ul>
+<li><strong>Shell 脚本的可读性悬崖很陡。</strong> 简单管道人人能读；一旦上了 <code>awk</code> 的 <code>BEGIN/END</code>、<code>trap</code>、子 shell 变量作用域、<code>IFS</code> 操作，团队里能维护的人可能只剩一两个。而且 Shell 没有类型、没有测试框架（bats 小众）、没有 lint（shellcheck 只查一部分），错误在运行时才暴露。</li>
+<li><strong>Node 的读者基数大得多。</strong> 前端、后端、全栈都能读；有 <code>eslint</code>、<code>prettier</code>、</li>
+</ul>
+</main>
+<footer>Zero dependencies. Hosted on GitHub Pages.</footer>
+</body></html>

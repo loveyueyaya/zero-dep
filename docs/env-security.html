@@ -1,11 +1,8 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
+<html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="零依赖工具与工程实践 — devkit, envcheck, 技术文档">
-<title>.env 文件的 10 个安全隐患与防护</title>
-<style>
+<meta name="description" content="Zero-dependency tools: envcheck, devkit, and practical engineering guides">
+<title>.env 文件的 10 个安全隐患与防护</title><style>
 :root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
 *{box-sizing:border-box}
 body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
@@ -31,15 +28,9 @@ footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:v
 .card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
 .card h3{margin-top:0}
 .meta{color:var(--muted);font-size:.85rem}
-</style>
-</head>
-<body>
-<header>
-  <h1><a href="/">Zero-Dependency Tools</a></h1>
-  <nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">零依赖指南</a><a href="/docs/devkit-cookbook.html">devkit 手册</a><a href="/docs/env-security.html">.env 安全</a><a href="/docs/cicd-checklist.html">CI/CD 清单</a></nav>
-</header>
-<main>
-<h1>.env 文件的 10 个安全隐患与防护</h1>
+</style></head>
+<body><header><h1><a href="/zero-dep/">Zero-Dependency Tools</a></h1><nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">为什么零依赖工具值得用</a><a href="/docs/devkit-cookbook.html">devkit Cookb</a><a href="/docs/env-security.html">.env 文件的 10 </a><a href="/docs/cicd-checklist.html">CI/CD 上线前检查清</a><a href="/docs/node-zero-dep-patterns.html">Node.js 零依赖实</a><a href="/docs/csv-edge-cases.html">CSV 解析的 15 个</a><a href="/docs/shell-vs-node.html">什么时候用 Shell，</a><a href="/docs/port-scanner-ethics.html">端口扫描的技术原理与合法</a></nav></header>
+<main><h1>.env 文件的 10 个安全隐患与防护</h1>
 <p><code>.env</code> 把配置与代码分离，但也把密钥从代码审计的视野中移了出去。下面 10 个隐患按"泄露→误用→失效"的顺序排列，每条给出问题、真实后果、检测方法和修复方案。</p>
 <p>---</p>
 <h2>1. 提交到 git 泄露</h2>
@@ -197,10 +188,6 @@ footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:v
 <p>---</p>
 <h2>10. 缺失变量静默失败</h2>
 <p><strong>问题</strong>：<code>process.env.MISSING</code> 得到 <code>undefined</code>，传给下游变成 <code>"undefined"</code> 字符串、空连接串、或 <code>NaN</code>，程序继续跑，错误在几分钟或几小时后才以奇怪的形式暴露。典型：<code>SMTP_HOST</code> 缺失，发信全部静默丢弃；</p>
-
 </main>
-<footer>
-  Built with zero dependencies. Hosted on GitHub Pages.
-</footer>
-</body>
-</html>
+<footer>Zero dependencies. Hosted on GitHub Pages.</footer>
+</body></html>

@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Zero-dependency tools: envcheck, devkit, and practical engineering guides">
+<title>Node.js 零依赖实现的 12 个模式</title><style>
+:root{--bg:#0d1117;--fg:#c9d1d9;--muted:#8b949e;--accent:#58a6ff;--border:#30363d;--code:#161b22}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+header{border-bottom:1px solid var(--border);padding:1.5rem 2rem;position:sticky;top:0;background:var(--bg);z-index:10}
+header h1{margin:0;font-size:1.2rem}
+header h1 a{color:var(--fg);text-decoration:none}
+nav{margin-top:.5rem}
+nav a{color:var(--accent);margin-right:1.2rem;text-decoration:none;font-size:.9rem}
+nav a:hover{text-decoration:underline}
+main{max-width:820px;margin:0 auto;padding:2rem}
+h1,h2,h3{line-height:1.3;margin-top:2rem;margin-bottom:.8rem}
+h1{font-size:1.8rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h2{font-size:1.4rem}
+h3{font-size:1.1rem}
+p{margin:.8rem 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:.15em .4em;border-radius:3px;font-size:.9em;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.88em}
+ul{padding-left:1.5rem}
+li{margin:.3rem 0}
+footer{border-top:1px solid var(--border);padding:2rem;text-align:center;color:var(--muted);font-size:.85rem}
+.card{border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin:1rem 0}
+.card h3{margin-top:0}
+.meta{color:var(--muted);font-size:.85rem}
+</style></head>
+<body><header><h1><a href="/zero-dep/">Zero-Dependency Tools</a></h1><nav><a href="/">首页</a><a href="/docs/zero-dep-guide.html">为什么零依赖工具值得用</a><a href="/docs/devkit-cookbook.html">devkit Cookb</a><a href="/docs/env-security.html">.env 文件的 10 </a><a href="/docs/cicd-checklist.html">CI/CD 上线前检查清</a><a href="/docs/node-zero-dep-patterns.html">Node.js 零依赖实</a><a href="/docs/csv-edge-cases.html">CSV 解析的 15 个</a><a href="/docs/shell-vs-node.html">什么时候用 Shell，</a><a href="/docs/port-scanner-ethics.html">端口扫描的技术原理与合法</a></nav></header>
+<main><h1>Node.js 零依赖实现的 12 个模式</h1>
+<p>以下每个模式都是独立可运行的 CommonJS 模块,只使用 Node.js 内置模块(<code>node:http</code>、<code>node:fs</code>、<code>node:crypto</code>、<code>node:path</code>、<code>node:url</code>、<code>node:events</code>、<code>node:util</code>、<code>node:os</code>)。所有示例在 Node 18+ 可直接运行。</p>
+<p>---</p>
+<h2>模式 1:HTTP 服务器</h2>
+<p><strong>问题</strong>:用一个 web 框架起服务,你其实只用了它 5% 的能力,却引入了几百个传递依赖、平均 10MB 的 <code>node_modules</code>、以及无法审计的攻击面。Node 自带的 <code>http</code> 模块本身就是一个成熟的 HTTP/1.1 服务器实现(keep-alive、chunked、流式响应都支持)。直接用它,启动时间从数百毫秒降到几十毫秒。</p>
+<p><strong>代码</strong> <code>01-server.js</code>:</p>
+<pre><code class="lang-js">const http = require('node:http');
+
+const server = http.createServer(async (req, res) =&gt; {
+  // 统一响应辅助
+  const send = (status, body, headers = {}) =&gt; {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+    res.writeHead(status, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Length': buf.length,
+      ...headers,
+    });
+    res.end(buf);
+  };
+
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+    if (req.method === 'GET' &amp;&amp; url.pathname === '/hello') {
+      return send(200, 'hello world');
+    }
+    if (req.method === 'POST' &amp;&amp; url.pathname === '/echo') {
+      // 流式读取请求体,不 buffer 整个 body 再处理
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      return send(200, Buffer.concat(chunks), { 'Content-Type': 'application/octet-stream' });
+    }
+    send(404, 'Not Found');
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) send(500, 'Internal Server Error');
+    else res.destroy();
+  }
+});
+
+// keepAliveTimeout 默认 5s,headersTimeout 默认 60s
+server.keepAliveTimeout = 5000;
+server.headersTimeout = 10000;
+server.requestTimeout = 30000;
+
+server.listen(3000, () =&gt; console.log('listening on :3000'));
+
+// 未捕获异常不能让进程默默死掉
+server.on('clientError', (err, socket) =&gt; {
+  if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+});</code></pre>
+<p><strong>关键点</strong>:</p>
+<ul>
+<li><code>req</code> 与 <code>res</code> 都是可读/可写流,不要用 <code>req.on('data')</code> 拼字符串处理大 body,要用 <code>for await</code> 消费或直接 pipe。</li>
+<li><code>headersTimeout</code> 必须小于或等于 <code>requestTimeout</code>,否则 Node 会在启动时告警。Slowloris 攻击针对的就是 header 读取阶段,所以这两个值必须显式设置。</li>
+<li><code>clientError</code> 事件不处理的话,畸形请求会让 socket 静默丢弃,客户端只看到连接被重置,难以排查。</li>
+<li><code>res.headersSent</code> 判断用于错误处理分支:一旦 head 已发出,只能 <code>destroy()</code> 连接,不能再 <code>writeHead</code>。</li>
+</ul>
+<p>---</p>
+<h2>模式 2:路由(正则匹配 + 路径参数)</h2>
+<p><strong>问题</strong>:路由本质是把 <code>METHOD + pathname</code> 映射到 handler。手写 <code>if (pathname === '/x')</code> 无法处理 <code>/users/42</code> 这类参数化路径。零依赖方案是把路由注册成有序列表,path 编译成正则,参数用命名捕获组提取。注意顺序敏感:先注册的先匹配。</p>
+<p><strong>代码</strong> <code>02-router.js</code>:</p>
+<pre><code class="lang-js">function compilePath(pattern) {
+  // /users/:id/posts/:postId  -&gt;  ^/users/([^/]+)/posts/([^/]+)/?$
+  const keys = [];
+  const parts = pattern.split('/').map((seg) =&gt; {
+    if (seg.startsWith(':')) {
+      keys.push(seg.slice(1));
+      return '([^/]+)';
+    }
+    return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&amp;'); // 转义字面量
+  });
+  const source = '^' + parts.join('/').replace(/\/$/, '') + '/?$';
+  return { regex: new RegExp(source), keys };
+}
+
+class Router {
+  constructor() { this.routes = []; }
+  add(method, pattern, handler) {
+    const { regex, keys } = compilePath(pattern);
+    this.routes.push({ method, regex, keys, handler });
+    return this;
+  }
+  get(p, h) { return this.add('GET', p, h); }
+  post(p, h) { return this.add('POST', p, h); }
+
+  match(method, pathname) {
+    for (const r of this.routes) {
+      if (r.method !== method) continue;
+      const m = r.regex.exec(pathname);
+      if (!m) continue;
+      const params = {};
+      r.keys.forEach((k, i) =&gt; {
+        params[k] = decodeURIComponent(m[i + 1]);
+      });
+      return { handler: r.handler, params };
+    }
+    return null;
+  }
+}
+
+// ---- demo ----
+const http = require('node:http');
+const router = new Router();
+router.get('/users/:id/posts/:postId', ({ params }) =&gt;
+  ({ body: `user=${params.id} post=${params.postId}` }));
+router.get('/users/:id', ({ params }) =&gt; ({ body: `user=${params.id}` }));
+router.get('/', () =&gt; ({ body: 'root' }));
+
+http.createServer((req, res) =&gt; {
+  const url = new URL(req.url, 'http://x');
+  const hit = router.match(req.method, url.pathname);
+  if (!hit) { res.writeHead(404); return res.end('404'); }
+  // 参数与原查询串合并传入
+  const params = { ...hit.params, ...Object.fromEntries(url.searchParams) };
+  const { body, status = 200 } = hit.handler({ params, req, res });
+  res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(body);
+}).listen(3001, () =&gt; console.log('router on :3001'));</code></pre>
+<p><strong>关键点</strong>:</p>
+<ul>
+<li><strong>顺序即优先级</strong>:<code>/users/:id</code> 必须注册在 <code>/users/new</code> 之后,否则 <code>new</code> 被当 id 匹配。这是 Express 同款行为,写在注释里提醒维护者。</li>
+<li><strong>字面量必须转义</strong>:<code>:id</code> 之外的分段若含 <code>.</code> <code>+</code> <code>(</code>,不转义会变成正则元字符,<code>/v1.0/x</code> 会匹配到 <code>/v1a0/x</code>。</li>
+<li><strong><code>decodeURIComponent</code> 可能抛 <code>URIError</code></strong>:<code>/users/%</code> 会直接崩掉请求,应 try/catch 返回 400。</li>
+<li>尾部 <code>\/?$</code> 让 <code>/users</code> 和 <code>/users/</code> 等价,避免边缘 404。</li>
+</ul>
+<p>---</p>
+<h2>模式 3:中间件链(数组 + next)</h2>
+<p><strong>问题</strong>:认证、日志、解析、错误处理这些横切关注点如果塞进每个 handler 会重复失控。中间件模型把 handler 变成 <code>(ctx, next)</code> 的函数序列,数组按序执行,<code>next()</code> 触发下一个。零依赖的核心是构造一个 <code>dispatch(i)</code> 递归,并保证"同一中间件只能调一次 next"。</p>
+<p><strong>代码</strong> <code>03-middleware.js</code>:</p>
+<pre><code class="lang-js">const http = require('node:http');
+
+class App {
+  constructor() { this.stack = []; }
+  use(fn) { this.stack.push(fn); return this; }
+
+  compose(ctx) {
+    let lastIndex = -1;
+    const dispatch = (i) =&gt; {
+      if (i &lt;= lastIndex) return Promise.reject(new Error('next() called multiple times'));
+      lastIndex = i;
+      const fn = this.stack[i];
+      if (!fn) return Promise.resolve();
+      try {
+        const ret = fn(ctx, () =&gt; dispatch(i + 1));
+        return ret &amp;&amp; typeof ret.then === 'function' ? ret : Promise.resolve(ret);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    return dispatch(0);
+  }
+
+  async handle(req, res) {
+    const ctx = { req, res, state: {}, status: 200, body: '' };
+    try {
+      await this.compose(ctx);
+      if (!res.headersSent) {
+        res.writeHead(ctx.status, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(ctx.body);
+      }
+    } catch (err) {
+      console.error('unhandled', err);
+      if (!res.headersSent) { res.writeHead(500); res.end('Server Error'); }
+    }
+  }
+}
+
+// ---- demo ----
+const app = new App();
+let requestId = 0;
+
+app.use(async (ctx, next) =&gt; {
+  ctx.state.id = ++requestId;
+  const t = Date.now();
+  await next();                       // 峰值环绕:下一层执行完再回来
+  ctx.state.duration = Date.now() - t;
+  ctx.res.setHeader('X-Duration', ctx.state.duration);
+});
+
+app.use(async (ctx, next) =&gt; {
+  if (ctx.req.headers['x-token'] !== 'secret') {
+    ctx.status = 401;
+    ctx.body = 'unauthorized';
+    return;                            // 不再调 next,链终止
+  }
+  await next();
+});
+
+app.use(async (ctx) =&gt; {
+  ctx.body = `route ok, req#${ctx.state.id}`;
+});
+
+http.createServer((req, res) =&gt; app.handle(req, res)).listen(3002, () =&gt; console.log('mw on :3002'));</code></pre>
+<p><strong>关键点</strong>:</p>
+<ul>
+<li><strong><code>lastIndex</code> 守卫</strong>是必须的。中间件忘记 <code>await next()</code> 又调两次 next,会让下游 handler 跑两遍,响应重复写出甚至触发 <code>ERR_STREAM_WRITE_AFTER_END</code>。这一招直接借自 koa-compose 的防御。</li>
+<li><strong><code>next()</code> 返回 Promise</strong>:调用方 <code>await next()</code> 得到下游完成信号,从而支持"响应后逻辑"(耗时统计、事务提交、资源释放)。若不 await,那些后置逻辑会和下游并发交错,拿到 <code>headersSent=true</code> 的竞态。</li>
+<li><strong>终止链靠"不调 next"而非 return 值</strong>:中间件把状态写进 <code>ctx</code>,终止就是把 <code>ctx.body/status</code> 填好返回。这是显式且可组合的方案,而不是靠 throw。错误走 reject,由顶层 <code>try/catch</code> 统一转 500。</li>
+<li><strong>不要跨请求复用 ctx</strong>:每次 <code>handle</code> 新建 <code>ctx</code>,否则并发请求共享 <code>state</code>。</li>
+</ul>
+<p>---</p>
+<h2>模式 4:静态文件服务(含 MIME、Range)</h2>
+<p><strong>问题</strong>:静态服务看似"读文件吐回去",但要正确处理:目录穿越(<code>../</code>)、MIME 嗅探、<code>Range</code> 请求(视频拖动、断点续传依赖它)、<code>If-Modified-Since</code>/<code>ETag</code> 缓存协商、以及用流而非 <code>readFileSync</code> 避免内存被大文件打爆。</p>
+<p><strong>代码</strong> <code>04-static.js</code>:</p>
+<pre><code class="lang-js">const http = require('node:http');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const ROOT = path.resolve(__dirname, 'public');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function safeResolve(root, reqPath) {
+  // 先 decode,再 normalize,再校验前缀,顺序不能错
+  const decoded = decodeURIComponent(reqPath.split('?')[0]);
+  const joined = path.join(root, path.normalize(decoded).replace(/^(\.\.[/\\])+/, ''));
+  const resolved = path.resolve(joined);
+  if (resolved !== root &amp;&amp; !resolved.startsWith(root + path.sep)) return null;
+  return resolved;
+}
+
+async function serveStatic(req, res, reqPath) {
+  const file = safeResolve(ROOT, reqPath);
+  if (!file) { res.writeHead(400); return res.end('Bad path'); }
+
+  let stat;
+  try {
+    stat = await fsp.stat(file);
+    if (stat.isDirectory()) {
+      const index = path.join(file, 'index.html');
+      stat = await fsp.stat(index);
+      return sendFile(req, res, index, stat);
+    }
+  } catch { res.writeHead(404); return res.end('Not Found'); }
+
+  sendFile(req, res, file, stat);
+}
+
+function sendFile(req, res, file, stat) {
+  const mime = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+
+  if (req.headers['if-none-match'] === etag) { res.writeHead(304); return res.end(); }
+
+  const range = req.headers.range;
+  let start = 0, end = stat.size - 1, status = 200;
+  const headers = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'ETag': etag,
+    'Last-Modified': stat.mtime.toUTCString(),
+  };
+
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (!m) { res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` }); return res.end(); }
+    if (m[1] === '') {           // 后缀范围:bytes=-500 表示最后 500 字节
+      start = Math.max(0, stat.size - Number(m[2]));
+    } else {
+      start = Number(m[1]);
+      end = m[2] === '' ? stat.size - 1 : Math.min(Number(m[2]), stat.size - 1);
+    }
+    if (start &gt; end || start &gt;= stat.size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` }); return res.end();
+    }
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
+  }
+
+  headers['Content-Length'] = end - start + 1;
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(file, { start, end }).pipe(res);
+}
+
+// demo
+http.createServer((req, res) =&gt; {
+  if (req.method !== 'GET' &amp;&amp; req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
+  serveStatic(req, res, req.url);
+}).listen(3003, () =&gt; console.log('static on :3003, root=', ROOT));</code></pre>
+<p><strong>关键点</strong>:</p>
+<ul>
+<li><strong>目录穿越的三重防线</strong>:先 <code>decodeURIComponent</code>(否则 <code>%2e%2e%2f</code> 绕过),再 <code>path.normalize</code> 去掉 <code>..</code>,最后 <code>path.resolve</code> 后用 <code>startsWith(root + path.sep)</code> 做<strong>前缀校验</strong>。只做字符串 <code>includes('..')</code> 是不够的,Windows 的反斜杠、编码变体都能绕过。</li>
+<li><strong><code>Range</code> 的 416 语义</strong>:非法或越界范围必须回 <code>416</code> 且带 <code>Content-Range: bytes */总长</code>,否则播放器行为异常。<code>bytes=-500</code> 是"末尾 500 字节",和 <code>bytes=0-500</code> 方向相反,是断点续传的常见坑。</li>
+<li><strong>流式 + <code>start/end</code></strong>:<code>createReadStream</code> 的 <code>start/end</code> 让 Range 响应零拷贝,内存 O(64KB)。不要 <code>readFileSync</code> 整个文件再切片。</li>
+<li><strong><code>ETag</code> 与 <code>HEAD</code></strong>:<code>HEAD</code> 必须同样返回头(含 <code>Content-Length</code>)但不发 body;304 要回 <code>If-None-Match</code> 匹配的 ETag,省掉重复传输。</li>
+</ul>
+<p>---</p>
+<h2>模式 5:表单/JSON 解析(含大小限制)</h2>
+<p><strong>问题</strong>:把 <code>req</code> 当字符串 <code>+=</code> 拼接会在大 body 下吃光内存,且攻击者一个 10GB 的 <code>Content-Length</code> 就能打爆你。还要处理:Content-Type 分流(form 与 JSON)、<code>urlencoded</code> 解码、坏 JSON 回 400。核心是<strong>边读边计数,超限立刻断开</strong>。</p>
+<p><strong>代码</strong> <code>05-body.js</code>:</p>
+<pre><code>function readBody(req, { limit = 1 &lt;&lt; 20, timeout = 5000 } = {}) {
+  return new Promise((resolve, reject) =&gt; {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) &amp;&amp; declared &gt; limit) {
+      return reject(Object.assign(new Error('too large'), { status: 413 }));
+    }
+
+    const chunks = [];
+    let size = 0;
+    const timer = setTimeout(() =&gt; {
+      req.destroy();
+      reject(Object.assign(new Error('body timeout'), { status: 408 }));
+    }, timeout);
+
+</code></pre>
+</main>
+<footer>Zero dependencies. Hosted on GitHub Pages.</footer>
+</body></html>
